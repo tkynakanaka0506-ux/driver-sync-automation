@@ -3039,22 +3039,25 @@ def update_onedrive_values_only(
         )
         logging.info("API詳細を保存: %s", API_DEBUG_PATH.name)
 
+        # 列の表示/非表示はパスワードの有無に関係なく毎回適用する
+        # （列追加でずれた時に、実番号の列が見えたままにならないように）
+        for visible_col_name in MASKED_COLUMN_NAMES:
+            visible_col = col_map.get(visible_col_name)
+            if visible_col:
+                graph_set_column_width(
+                    graph_token, item_id, ws_name,
+                    col_letter_from_index(visible_col),
+                    MASKED_COLUMN_WIDTH, session_id,
+                )
+        for hidden_col_name in PROTECTED_HIDDEN_COLUMN_NAMES:
+            hidden_col = col_map.get(hidden_col_name)
+            if hidden_col:
+                graph_set_column_width(
+                    graph_token, item_id, ws_name,
+                    col_letter_from_index(hidden_col), 0, session_id,
+                )
+
         if sheet_password:
-            for visible_col_name in MASKED_COLUMN_NAMES:
-                visible_col = col_map.get(visible_col_name)
-                if visible_col:
-                    graph_set_column_width(
-                        graph_token, item_id, ws_name,
-                        col_letter_from_index(visible_col),
-                        MASKED_COLUMN_WIDTH, session_id,
-                    )
-            for hidden_col_name in PROTECTED_HIDDEN_COLUMN_NAMES:
-                hidden_col = col_map.get(hidden_col_name)
-                if hidden_col:
-                    graph_set_column_width(
-                        graph_token, item_id, ws_name,
-                        col_letter_from_index(hidden_col), 0, session_id,
-                    )
             graph_patch_range_values(
                 graph_token, item_id, ws_name,
                 PASSWORD_STORAGE_CELL, [[sheet_password]], session_id,
