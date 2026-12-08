@@ -90,6 +90,32 @@ cron-job.org (15分ごとHTTP POST)
   （このリポジトリのみ、Secrets: Read and write）
 - `SHEET_PASSWORD`: 携帯番号列のシート保護パスワード（`DRIVER_SYNC_SHEET_PASSWORD`として渡す）
 
+## トークン切れ対応（同期が止まった時）
+
+- 症状: Actions の `driver-sync` / `shipping-summary` が毎回失敗し、ログに
+  「認証トークンが無効または期限切れです」。`Persist refreshed token cache` ステップに
+  `HTTP 401: Bad credentials` が出ていれば原因は `SECRETS_PAT` の失効。
+- 原因の連鎖: `SECRETS_PAT` 失効 → `TOKEN_CACHE_B64` が書き戻されず古いまま →
+  MSALのリフレッシュトークン（約90日）が切れて全実行が失敗。
+  （2026-11-15頃から発生。以前は書き戻し失敗が成功扱いで見えなかったため、
+  `continue-on-error` を外し、毎回 `::error::` 注釈・1日1回はジョブ失敗で通知する形に変更済み）
+- 復旧手順:
+  1. GitHub > Settings > Developer settings > Fine-grained tokens で新PATを作成
+     （対象=このリポジトリのみ、Secrets: Read and write、有効期限は長め）。
+  2. `gh secret set SECRETS_PAT --repo tkynakanaka0506-ux/driver-sync-automation`（PATを貼り付け）
+  3. PCで `python driver_sync.py` を1回実行（トークン更新。切れていれば `--login`）→
+     `base64 -w0 token_cache.bin | gh secret set TOKEN_CACHE_B64 --repo tkynakanaka0506-ux/driver-sync-automation`
+  4. `gh workflow run driver-sync` で成功を確認。
+- PCのスケジューラ類（Windowsタスク・Claudeの定期タスク）で同期を回さないこと。
+  クラウドとOneDriveのファイルロックが競合する。
+
+## 月次の出荷分抽出（export_month.py）
+
+`python export_month.py 2026-11` で、営業用Excelから指定月に出荷した行だけを
+書式・数式そのままで抜き出し、`Desktop/ドライバー情報バックアップ/2026-11/` に保存する。
+表(table)の範囲を実データに縮め、範囲外の罫線・背景色・値・行高さは残さない。
+OneDrive上の営業用Excelには書き込まない。
+
 ## 外部サービス側の設定（cron-job.org、コード管理外）
 
 - ジョブ名: `driver-sync`

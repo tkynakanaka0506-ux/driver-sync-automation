@@ -96,6 +96,7 @@ EXCEL_OUTPUT_COLUMNS = [
     "車型",
     "会社名",
     "乗務員",
+    "都道府県",
     "車番",
     "携帯番号",
     "依頼先",
@@ -105,7 +106,7 @@ EXCEL_OUTPUT_COLUMNS = [
 # 出力Excel 行色（A〜E=案件情報 / F〜K=★ドライバー情報★）
 # ---------------------------------------------------------------------------
 CASE_BLOCK_COLUMN_NAMES = ("案件No", "案件名", "出荷日", "着日", "備考", "型式")
-DRIVER_BLOCK_COLUMN_NAMES = ("車型", "会社名", "乗務員", "車番", "携帯番号")
+DRIVER_BLOCK_COLUMN_NAMES = ("車型", "会社名", "乗務員", "都道府県", "車番", "携帯番号")
 # 依頼先・携帯番号秘は色分け対象外。常に塗りつぶしなし（白）にする。
 WHITE_FILL_COLUMN_NAMES = ("依頼先", "携帯番号秘")
 
@@ -766,14 +767,13 @@ def append_record_from_row_tuple(
     else:
         driver = leg_fields_at(row_tuple, primary, 0)
 
-    # 都道府県が設定されている場合、1次配送時のみ車番の頭に付与（例: Z列="福岡" + AA列="1111" → "福岡1111"）
+    # 都道府県が設定されている場合、1次配送時のみ都道府県を別列に格納（車番には付与しない）
     # 中継あり(has_relay)は2次配送車なので都道府県を付与しない（拠点の都道府県が対象外の可能性）
     plate_val = driver["plate"]
+    pref_val = ""
     pref_col = effective_map.get("prefecture", "")
     if pref_col and not has_relay:
         pref_val = str(cell(row_tuple, pref_col) or "").strip()
-        if pref_val and plate_val:
-            plate_val = f"{pref_val}{plate_val}"
 
     results.append(
         {
@@ -791,6 +791,7 @@ def append_record_from_row_tuple(
             "車型": join_car_row(row_tuple, effective_map["car"]),
             "会社名": driver["company"],
             "乗務員": driver["driver"],
+            "都道府県": pref_val,
             "車番": plate_val,
             "携帯番号": driver["phone"],
             "携帯番号秘": driver["phone"],
@@ -1317,23 +1318,36 @@ BROWSER_UA = {
 }
 
 
-def download_share_file(share_url: str) -> bytes:
+def download_share_file(share_url: str, max_retries: int = 4) -> bytes:
     """匿名共有リンク(1drv.ms)から直接ダウンロード（認証不要・元ファイルは読取のみ）。
 
-    検証で確定した方式：リンク末尾に download=1 を付け、ブラウザ相当のUAで
-    リダイレクトを追従すると、xlsx 本体が取得できる。
+    503等の一時的サーバーエラーは指数バックオフでリトライする（再発防止）。
     """
     sep = "&" if "?" in share_url else "?"
     url = f"{share_url}{sep}download=1"
-    res = requests.get(url, headers=BROWSER_UA, timeout=180, allow_redirects=True)
-    if not res.ok:
-        raise RuntimeError(f"ファイル取得失敗: {res.status_code} {res.text[:200]}")
-    if res.content[:4] != b"PK\x03\x04":
-        raise RuntimeError(
-            "取得データがExcel(xlsx)ではありません。"
-            f"先頭バイト={res.content[:8]!r} 最終URL={res.url[:120]}"
-        )
-    return res.content
+    last_err: Exception | None = None
+    for attempt in range(max_retries):
+        if attempt > 0:
+            wait = 10 * (2 ** (attempt - 1))  # 10s, 20s, 40s
+            logging.info("ファイル取得リトライ %d/%d（%d秒待機）", attempt, max_retries - 1, wait)
+            time.sleep(wait)
+        try:
+            res = requests.get(url, headers=BROWSER_UA, timeout=180, allow_redirects=True)
+        except requests.RequestException as exc:
+            last_err = exc
+            continue
+        if res.status_code in (503, 502, 504):
+            last_err = RuntimeError(f"ファイル取得失敗: {res.status_code} {res.text[:200]}")
+            continue
+        if not res.ok:
+            raise RuntimeError(f"ファイル取得失敗: {res.status_code} {res.text[:200]}")
+        if res.content[:4] != b"PK\x03\x04":
+            raise RuntimeError(
+                "取得データがExcel(xlsx)ではありません。"
+                f"先頭バイト={res.content[:8]!r} 最終URL={res.url[:120]}"
+            )
+        return res.content
+    raise RuntimeError(f"ファイル取得失敗（{max_retries}回試行）: {last_err}")
 
 
 def sharepoint_scopes(config: dict[str, Any]) -> list[str]:
@@ -1864,6 +1878,18 @@ def rows_to_xlsx_bytes(rows: list[dict[str, Any]], config: dict[str, Any] | None
     return buf.getvalue()
 
 
+# Excelが日付・時刻と誤認する車番（例: 11-77 → 1977年11月）を文字列のまま書くための判定
+_DATE_LIKE_PLATE_RE = re.compile(r"^\d{1,4}[-/.:]\d{1,4}(?:[-/.:]\d{1,4})?$")
+
+
+def plate_for_excel(value: Any) -> Any:
+    """日付に化けやすい車番は先頭に ' を付け、Excelに文字列として扱わせる。"""
+    text = str(value).strip() if value is not None else ""
+    if text and _DATE_LIKE_PLATE_RE.match(text):
+        return "'" + text
+    return value
+
+
 def cell_output_value(
     row: dict[str, Any],
     col_name: str,
@@ -1888,6 +1914,8 @@ def cell_output_value(
                 f"{hidden_col_letter}{excel_row},\"{MASK_TEXT}\")"
             )
         return MASK_TEXT
+    if col_name == "車番":
+        return plate_for_excel(value)
     return value
 
 
@@ -2326,6 +2354,33 @@ def apply_driver_check_column(
         sum(1 for v in new_values if v[0] == "×"),
         sum(1 for v in new_values if v[0] == ""),
     )
+
+
+def graph_reset_general_format(
+    graph_token: str,
+    item_id: str,
+    sheet_name: str,
+    address: str,
+    row_count: int,
+    session_id: str,
+) -> None:
+    """1列分の範囲を表示形式「標準」に戻す（前回の日付形式が残って車番が日付表示になるのを防ぐ）。失敗しても同期は続行。"""
+    seg = worksheet_segment(sheet_name)
+    url = (
+        f"{GRAPH_BASE}/me/drive/items/{item_id}/workbook/"
+        f"{seg}/range(address='{address}')"
+    )
+    res = graph_request_with_retry(
+        "PATCH",
+        url,
+        graph_token,
+        session_id=session_id,
+        json={"numberFormat": [["General"] for _ in range(row_count)]},
+    )
+    if not res.ok:
+        logging.warning(
+            "表示形式リセット失敗(%s): %s %s", address, res.status_code, res.text[:200]
+        )
 
 
 def graph_set_number_format(
@@ -2787,6 +2842,24 @@ def update_onedrive_values_only(
             ", ".join(f"{k}={col_letter_from_index(v)}" for k, v in col_map.items()),
         )
 
+        # ヘッダー行を col_map に合わせて更新（列追加後も正しいラベルを維持）
+        try:
+            min_col = min(col_map.values())
+            max_col = max(col_map.values())
+            header_row_data = [""] * (max_col - min_col + 1)
+            for field, cidx in col_map.items():
+                header_row_data[cidx - min_col] = field
+            hdr_addr = (
+                f"{col_letter_from_index(min_col)}{table_header_row}"
+                f":{col_letter_from_index(max_col)}{table_header_row}"
+            )
+            graph_patch_range_values(
+                graph_token, item_id, ws_name, hdr_addr, [header_row_data], session_id
+            )
+            logging.info("ヘッダー行更新: %s", hdr_addr)
+        except Exception as _hdr_exc:
+            logging.warning("ヘッダー行更新失敗（スキップ）: %s", _hdr_exc)
+
         api_trace: dict[str, Any] = {
             "item_id": item_id,
             "worksheet": ws_name,
@@ -2829,6 +2902,17 @@ def update_onedrive_values_only(
                     "sample_last_row": matrix[-1] if matrix else [],
                 }
             )
+            plate_col_idx = col_map.get("車番")
+            if plate_col_idx:
+                plate_letter = col_letter_from_index(plate_col_idx)
+                graph_reset_general_format(
+                    graph_token,
+                    item_id,
+                    ws_name,
+                    f"{plate_letter}{data_start_row}:{plate_letter}{data_end_row}",
+                    row_count,
+                    session_id,
+                )
             graph_patch_range_values(
                 graph_token,
                 item_id,
@@ -3292,32 +3376,18 @@ def write_chukei_sheet(
       行7〜: データ（丸運管理シート＋中通滋賀管理シートのみ、出荷日昇順）
     """
     seg = f"worksheets('{CHUKEI_SHEET}')"
-    od = (config or {}).get("onedrive_output", {})
-    driver_sheet = od.get("sheet_name", "ドライバー情報")
 
-    # 行1〜5をドライバー情報シートからコピー（行4=注意書き、行5=★案件情報★ラベル行）
+    # シートのズームを100%に設定（リボンが小さく見える問題を解消）
     try:
-        src_url = (
-            f"{GRAPH_BASE}/me/drive/items/{item_id}/workbook/"
-            f"worksheets('{driver_sheet}')/range(address='A1:M5')"
+        zoom_url = (
+            f"{GRAPH_BASE}/me/drive/items/{item_id}/workbook/{seg}/sheetViews/0"
         )
-        src_res = graph_request_with_retry(
-            "GET", src_url, graph_token, session_id=session_id
+        graph_request_with_retry(
+            "PATCH", zoom_url, graph_token, session_id=session_id,
+            json={"zoom": 100},
         )
-        if src_res.ok:
-            src_values = src_res.json().get("values", [])
-            if src_values:
-                dst_url = (
-                    f"{GRAPH_BASE}/me/drive/items/{item_id}/workbook/"
-                    f"{seg}/range(address='A1:M5')"
-                )
-                graph_request_with_retry(
-                    "PATCH", dst_url, graph_token, session_id=session_id,
-                    json={"values": src_values},
-                )
-                logging.info("「%s」行1〜5をドライバー情報シートからコピー完了", CHUKEI_SHEET)
-    except Exception as exc:
-        logging.warning("「%s」行1〜5コピー失敗（スキップ）: %s", CHUKEI_SHEET, exc)
+    except Exception:
+        pass
 
     def sort_key(r: dict) -> tuple[int, int]:
         """出荷日 "M/D" を (月, 日) の整数タプルで返す。文字列ソートだと日付順が崩れるため。"""
@@ -3359,7 +3429,7 @@ def write_chukei_sheet(
             r.get("出荷日", ""),   r.get("着日", ""),
             r.get("備考", ""),     r.get("型式", ""),
             r.get("車型", ""),     r.get("会社名", ""),
-            r.get("乗務員", ""),   r.get("車番", ""),
+            r.get("乗務員", ""),   plate_for_excel(r.get("車番", "")),
             formula_k,             SOURCE_DISPLAY_NAMES.get(key, key),
             real_phone,            # M列: 実際の携帯番号（非表示列）
         ]
@@ -3393,6 +3463,12 @@ def write_chukei_sheet(
     if data_rows:
         data_end_row = DATA_START_ROW + len(data_rows) - 1
         data_address = f"A{DATA_START_ROW}:{last_col}{data_end_row}"
+        plate_letter = col_letter_from_index(CHUKEI_COLUMNS.index("車番") + 1)
+        graph_reset_general_format(
+            graph_token, item_id, CHUKEI_SHEET,
+            f"{plate_letter}{DATA_START_ROW}:{plate_letter}{data_end_row}",
+            len(data_rows), session_id,
+        )
         url_data = f"{GRAPH_BASE}/me/drive/items/{item_id}/workbook/{seg}/range(address='{data_address}')"
         res = graph_request_with_retry(
             "PATCH", url_data, graph_token, session_id=session_id,
@@ -3410,17 +3486,18 @@ def write_chukei_sheet(
         logging.info("「%s」シート: データなし", CHUKEI_SHEET)
 
     # 余剰行をクリア（前回より件数が減った場合）
+    # 300行分クリアして確実に古いデータを消す（50固定だと61件以上減った際に残骸が出るため）
     clear_start = data_end_row + 1
-    clear_end = clear_start + 50
+    clear_end = clear_start + 300
     clear_address = f"A{clear_start}:M{clear_end}"  # M列まで
-    clear_matrix = [[""] * total_cols for _ in range(51)]
+    clear_matrix = [[""] * total_cols for _ in range(301)]
     url_clear = f"{GRAPH_BASE}/me/drive/items/{item_id}/workbook/{seg}/range(address='{clear_address}')"
     graph_request_with_retry(
         "PATCH", url_clear, graph_token, session_id=session_id,
         json={"values": clear_matrix},
     )
 
-    # 列幅を適正に設定（A〜M列）
+    # 列幅設定（A〜M列）
     # A=案件No B=案件名 C=出荷日 D=着日 E=備考 F=型式 G=車型 H=会社名 I=乗務員 J=車番 K=携帯番号 L=依頼先 M=携帯番号実(非表示:幅5)
     col_widths = [90, 260, 75, 75, 160, 260, 100, 130, 80, 120, 100, 80, 5]
     for i, width in enumerate(col_widths):
@@ -3437,33 +3514,21 @@ def write_chukei_sheet(
         except Exception:
             pass
 
-    # データ行: 折り返し有効 → autofitRows で内容に合わせた行高さを自動設定
+    # データ行: 固定高さ40pt
     if data_rows:
-        wrap_address = f"A{DATA_START_ROW}:L{data_end_row}"  # L列まで（M列=非表示は折返し対象外）
-        wrap_url = (
+        data_fmt_url = (
             f"{GRAPH_BASE}/me/drive/items/{item_id}/workbook/{seg}"
-            f"/range(address='{wrap_address}')/format"
+            f"/range(address='A{DATA_START_ROW}:L{data_end_row}')/format"
         )
         try:
             graph_request_with_retry(
-                "PATCH", wrap_url, graph_token, session_id=session_id,
-                json={"wrapText": True},
+                "PATCH", data_fmt_url, graph_token, session_id=session_id,
+                json={"rowHeight": 40},
             )
         except Exception:
             pass
-        # autofitRows: 折り返し後のセル内容に合わせて行高さを自動調整
-        autofit_url = (
-            f"{GRAPH_BASE}/me/drive/items/{item_id}/workbook/{seg}"
-            f"/range(address='{wrap_address}')/format/autofitRows()"
-        )
-        try:
-            graph_request_with_retry(
-                "POST", autofit_url, graph_token, session_id=session_id,
-            )
-            logging.info("「%s」データ行 autofitRows 適用", CHUKEI_SHEET)
-        except Exception as exc:
-            logging.warning("autofitRows 失敗（スキップ）: %s", exc)
-    # ヘッダー行6は折り返しなし・固定高さ（M列=非表示のため L列まで）
+
+    # ヘッダー行6: 折り返しなし・固定高さ18pt
     hdr_fmt_url = (
         f"{GRAPH_BASE}/me/drive/items/{item_id}/workbook/{seg}"
         f"/range(address='A{HEADER_ROW}:L{HEADER_ROW}')/format"
@@ -3964,6 +4029,19 @@ def run_sync(
         all_rows.extend(rows)
 
     all_rows = prepare_rows_for_output(all_rows, today)
+
+    # 出荷日 10/1 以降のみ表示（9月以前を除外）
+    def _ship_date_ok(r: dict) -> bool:
+        val = str(r.get("出荷日") or "").strip()
+        if "/" not in val:
+            return True  # 日付不明は除外しない
+        try:
+            m, _ = val.split("/", 1)
+            return int(m) >= 10
+        except ValueError:
+            return True
+    all_rows = [r for r in all_rows if _ship_date_ok(r)]
+
     validate_row_quality(all_rows)
     validate_output_rows_integrity(all_rows)
     logging.getLogger().removeHandler(warning_counter)

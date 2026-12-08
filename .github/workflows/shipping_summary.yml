@@ -38,11 +38,14 @@ jobs:
 
       - name: Persist refreshed token cache back to secret
         if: always()
-        continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.SECRETS_PAT }}
         run: |
           if [ -f token_cache.bin ]; then
             NEW_B64=$(base64 -w0 token_cache.bin)
-            gh secret set TOKEN_CACHE_B64 --repo "${{ github.repository }}" --body "$NEW_B64"
+            if ! gh secret set TOKEN_CACHE_B64 --repo "${{ github.repository }}" --body "$NEW_B64"; then
+              echo "::error::SECRETS_PAT が無効または期限切れです。トークンが更新できず、いずれ同期が止まります。CLAUDE.md の「トークン切れ対応」に従って再発行してください。"
+              # 毎時の通知を避けるため、ジョブを失敗(メール通知)にするのは1日1回(UTC 0時台)だけ
+              if [ "$(date -u +%H)" = "00" ]; then exit 1; fi
+            fi
           fi

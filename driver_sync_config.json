@@ -7,7 +7,7 @@
   "list_display_name": "ドライバー情報",
   "header_rows": 4,
   "auto_detect_columns": true,
-  "arr_days_back": 7,
+  "arr_days_back": 100,
   "login_hint": "t_nakanishi@showa.co.jp",
   "onedrive_output": {
     "enabled": true,
@@ -30,10 +30,11 @@
       "車型": "G",
       "会社名": "H",
       "乗務員": "I",
-      "車番": "J",
-      "携帯番号": "K",
-      "携帯番号秘": "L",
-      "依頼先": "M"
+      "都道府県": "J",
+      "車番": "K",
+      "携帯番号": "L",
+      "携帯番号秘": "M",
+      "依頼先": "N"
     },
     "row_colors_by_case_name": {
       "㈱丸運　羽田京浜物流センター": "#C8E3F3",
