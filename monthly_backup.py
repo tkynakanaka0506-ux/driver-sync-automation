@@ -9,8 +9,10 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 import msal
@@ -43,6 +45,9 @@ def acquire_token() -> str:
     result = None
     if accounts:
         result = app.acquire_token_silent(GRAPH_SCOPES, account=accounts[0])
+    if (not result or "access_token" not in result) and os.environ.get("DRIVER_SYNC_UNATTENDED") == "1":
+        # 無人実行でブラウザを開くと誰も操作できず、時間切れで強制終了される（12/1の失敗の原因）
+        raise RuntimeError("認証トークンが無効です。driver_sync.py --login で再ログインしてください。")
     if not result or "access_token" not in result:
         login_hint = config.get("login_hint", "t_nakanishi@showa.co.jp")
         print(f"ブラウザが開きます。{login_hint} でサインインしてください。")
@@ -70,19 +75,28 @@ def main() -> int:
         "path", "/クロードコード/ドライバー情報_営業用.xlsx"
     )
 
-    today = date.today()
-    ym = today.strftime("%Y-%m")
+    # 月が替わったら「前月分」として保存する（以前は実行日の月名で保存していて1か月ずれていた）。
+    # 45分ごとの同期batから毎回呼ばれ、保存済みなら何もしない＝PCが1日に落ちていても後から必ず作られる。
+    first_of_month = date.today().replace(day=1)
+    ym = (first_of_month - timedelta(days=1)).strftime("%Y-%m")
     month_folder = BACKUP_FOLDER / ym
+    save_path = month_folder / f"ドライバー情報_{ym}_全体.xlsx"
+    shipped_path = month_folder / f"ドライバー情報_{ym}_出荷分.xlsx"
+    if save_path.exists() and shipped_path.exists():
+        return 0
     month_folder.mkdir(parents=True, exist_ok=True)
 
-    filename = f"ドライバー情報_{ym}.xlsx"
-    save_path = month_folder / filename
-
-    print(f"[monthly_backup] ダウンロード中: {remote_path}")
-    token = acquire_token()
-    data = get_onedrive_file_bytes(token, remote_path)
-    save_path.write_bytes(data)
-    print(f"[monthly_backup] 保存完了: {save_path}  ({len(data):,} bytes)")
+    if not save_path.exists():
+        print(f"[monthly_backup] ダウンロード中: {remote_path}")
+        token = acquire_token()
+        data = get_onedrive_file_bytes(token, remote_path)
+        save_path.write_bytes(data)
+        print(f"[monthly_backup] 保存完了: {save_path}  ({len(data):,} bytes)")
+    if not shipped_path.exists():
+        subprocess.run(
+            [sys.executable, str(SCRIPT_DIR / "export_month.py"), ym, "--src", str(save_path)],
+            check=True,
+        )
     return 0
 
 

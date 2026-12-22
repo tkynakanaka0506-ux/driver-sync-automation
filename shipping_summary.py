@@ -847,7 +847,7 @@ def run_summary(dry_run: bool = False, force_login: bool = False) -> int:
             source_counts[src] = source_counts.get(src, 0) + 1
         logging.info("依頼先別件数(表示範囲内): %s", source_counts)
         for row in ship_rows:
-            logging.info(
+            logging.debug(  # 1行ずつ毎回出すとログが1日数MBに膨らむため debug に
                 "出荷日サマリー対象行: 依頼先=%s 案件No=%s 出荷日=%s 案件名=%s",
                 row.get("依頼先", ""), row.get("案件No", ""), row.get("出荷日", ""), row.get("案件名", ""),
             )

@@ -303,11 +303,15 @@ def is_unattended() -> bool:
 
 def rotate_log_if_needed(max_bytes: int = 2_097_152) -> None:
     for path in (LOG_PATH, TASK_LOG_PATH):
-        if path.exists() and path.stat().st_size > max_bytes:
-            backup = path.with_suffix(path.suffix + ".old")
-            if backup.exists():
-                backup.unlink()
-            path.rename(backup)
+        # 作業ログは実行中のbatが開いたままなので名前変更できない。失敗しても同期は続ける（batの側で整理する）
+        try:
+            if path.exists() and path.stat().st_size > max_bytes:
+                backup = path.with_suffix(path.suffix + ".old")
+                if backup.exists():
+                    backup.unlink()
+                path.rename(backup)
+        except OSError:
+            pass
 
 
 def setup_logging(quiet_console: bool = False) -> None:
@@ -361,14 +365,35 @@ def write_status(
 _lock_fd: int | None = None
 
 
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return False
+        code = ctypes.c_ulong()
+        ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+        ctypes.windll.kernel32.CloseHandle(handle)
+        return code.value == 259  # STILL_ACTIVE
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
 def acquire_process_lock() -> None:
     global _lock_fd
     if LOCK_PATH.exists():
+        # 強制終了などで残ったロックは、書いたプロセスがもう動いていなければすぐ消す（以前は1時間待っていた）
         try:
             age = time.time() - LOCK_PATH.stat().st_mtime
-            if age > 3600:
+            pid = int(LOCK_PATH.read_text(encoding="ascii").strip() or 0)
+            if age > 3600 or not _pid_alive(pid):
                 LOCK_PATH.unlink(missing_ok=True)
-        except OSError:
+        except (OSError, ValueError):
             pass
     _lock_fd = os.open(str(LOCK_PATH), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     os.write(_lock_fd, str(os.getpid()).encode("ascii"))
@@ -3565,17 +3590,19 @@ def write_last_synced_label(graph_token: str, config: dict[str, Any]) -> None:
     item = graph_get_drive_item(graph_token, remote_path)
     item_id = item["id"]
     timestamp = datetime.now(JST).strftime("%Y/%m/%d %H:%M")
-    url = (
-        f"{GRAPH_BASE}/me/drive/items/{item_id}/workbook/"
-        f"worksheets('{sheet_name}')/range(address='E1')"
-    )
-    headers = {
-        "Authorization": f"Bearer {graph_token}",
-        "Content-Type": "application/json",
-    }
-    requests.patch(
-        url, headers=headers, json={"values": [[f"最終更新: {timestamp}"]]}
-    )
+    # 以前は「ドライバー情報」だけ書いていたため、出庫案件シートのE1が10/22のまま止まっていた
+    for name in (sheet_name, CHUKEI_SHEET):
+        url = (
+            f"{GRAPH_BASE}/me/drive/items/{item_id}/workbook/"
+            f"{worksheet_segment(name)}/range(address='E1')"
+        )
+        res = graph_request_with_retry(
+            "PATCH", url, graph_token, json={"values": [[f"最終更新: {timestamp}"]]}
+        )
+        if not res.ok:
+            logging.warning(
+                "最終更新時刻の書込に失敗 (%s): %s %s", name, res.status_code, res.text[:200]
+            )
 
 
 def publish_onedrive_for_sales(
