@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import base64
+import hashlib
 import json
 import logging
 import math
@@ -337,8 +338,10 @@ def write_status(
     last_patched_end_row: int | None = None,
     last_sheet_used_end_row: int | None = None,
     error: str | None = None,
+    fingerprint: str | None = None,
 ) -> None:
     payload: dict[str, Any] = {
+        "fingerprint": fingerprint,
         "updated_at": datetime.now().isoformat(timespec="seconds"),
         "ok": ok,
         "message": message,
@@ -2979,7 +2982,16 @@ def update_onedrive_values_only(
             previous_end_row=previous_end_row,
             used_last_row=used_last_row,
         )
-        if padding_end_row >= padding_start_row and col_map:
+        # 最終行が前回と同じなら範囲外の行は前回のまま正しいので、塗り直さない（1回あたり約3分の短縮）
+        padding_unchanged = (
+            data_end_row == previous_end_row and sheet_used_end_row >= padding_end_row
+        )
+        if padding_unchanged and padding_end_row >= padding_start_row:
+            logging.info(
+                "書込範囲外は前回と同じ（最終行=%d）— 塗り直しを省略", data_end_row
+            )
+            sheet_used_end_row = padding_end_row
+        elif padding_end_row >= padding_start_row and col_map:
             clear_address = clear_output_row_values(
                 graph_token,
                 item_id,
@@ -4118,6 +4130,37 @@ def run_sync(
 
     od = config.get("onedrive_output", {})
     sheet_used_end_row = data_end_row
+    fingerprint = sync_fingerprint(today, all_rows, issue_count, issue_messages, config)
+    prev = load_previous_status()
+    if (
+        od.get("enabled", True)
+        and not config.get("sync_sharepoint", False)
+        and os.environ.get("DRIVER_SYNC_FORCE") != "1"
+        and prev.get("ok")
+        and prev.get("fingerprint") == fingerprint
+    ):
+        graph_token = acquire_token(
+            config,
+            scopes=GRAPH_SCOPES,
+            force_login=force_login,
+            use_device_code=use_device_code,
+        )
+        try:
+            write_last_synced_label(graph_token, config)
+        except requests.RequestException as exc:
+            logging.warning("最終更新時刻の書込に失敗: %s", exc)
+        logging.info("前回から変更なし — 最終更新時刻のみ更新しました")
+        write_status(
+            ok=True,
+            message="sync-unchanged",
+            row_count=len(all_rows),
+            last_data_rows=len(all_rows),
+            last_patched_end_row=prev.get("last_patched_end_row"),
+            last_sheet_used_end_row=prev.get("last_sheet_used_end_row"),
+            fingerprint=fingerprint,
+        )
+        return 0
+
     if od.get("enabled", True):
         graph_token = acquire_token(
             config,
@@ -4140,8 +4183,41 @@ def run_sync(
         last_data_rows=len(all_rows),
         last_patched_end_row=data_end_row,
         last_sheet_used_end_row=sheet_used_end_row,
+        fingerprint=fingerprint,
     )
     return 0
+
+
+def sync_fingerprint(
+    today: date,
+    rows: list[dict[str, Any]],
+    issue_count: int,
+    issue_messages: list[str] | None,
+    config: dict[str, Any],
+) -> str:
+    """書き込む内容の指紋。日付・抽出結果・設定・このスクリプト自体が同じなら同じ値になる。"""
+    payload = json.dumps(
+        {
+            "today": str(today),
+            "rows": rows,
+            "issue_count": issue_count,
+            "issues": issue_messages or [],
+            "output": config.get("onedrive_output", {}),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        default=str,
+    ).encode("utf-8")
+    digest = hashlib.sha256(payload)
+    digest.update(Path(__file__).read_bytes())
+    return digest.hexdigest()
+
+
+def load_previous_status() -> dict[str, Any]:
+    try:
+        return json.loads(STATUS_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
 
 
 def main() -> int:

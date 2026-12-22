@@ -4,7 +4,13 @@ OneDrive上の4社（matsuzaki/松崎運輸, nakadori/中通, fukuoka/福岡ロ�
 車両依頼書・管理シートから案件・ドライバー情報を集計し、社内の「ドライバー情報_営業用.xlsm」
 （OneDrive上）へ書き込む自動同期システム。
 
-## 仕組みの全体像
+## 現在の運用（2026-12-22〜）
+
+- **実行元はこのPCだけ**: Windowsタスク「ドライバー情報反映」が45分ごとに `run_driver_sync.bat` を実行（driver_sync → shipping_summary → normalize_paste の順）。設定し直すときは `自動同期を開始.bat`。ログは `driver_sync_task.log`
+- **GitHub Actions（driver-sync / shipping-summary）は無効化中**。11/15からトークン切れで失敗し続けていたため。復活させるときは下の「トークン切れ対応」でトークンを更新してから `gh workflow enable` する。PCと同時に動かすとOneDriveのロックが競合する
+- **変更がなければ書き込まない**: 抽出結果・日付・設定・スクリプトの指紋が前回と同じなら、E1の最終更新時刻だけ更新して終了（約10秒）。強制的に全件書き込むときは `DRIVER_SYNC_FORCE=1`
+- 最終行が前回と同じときは、範囲外の交互色の塗り直しを省略する（1回あたり約2分の短縮）
+
 
 ```
 cron-job.org (15分ごとHTTP POST)
