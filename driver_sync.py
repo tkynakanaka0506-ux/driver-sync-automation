@@ -4159,6 +4159,7 @@ def run_sync(
             last_sheet_used_end_row=prev.get("last_sheet_used_end_row"),
             fingerprint=fingerprint,
         )
+        publish_direct_ship(graph_token, config, today, all_rows, issue_messages)
         return 0
 
     if od.get("enabled", True):
@@ -4171,6 +4172,7 @@ def run_sync(
         _, data_end_row, sheet_used_end_row = publish_onedrive_for_sales(
             graph_token, config, all_rows, issue_count, issue_messages
         )
+        publish_direct_ship(graph_token, config, today, all_rows, issue_messages)
 
     if config.get("sync_sharepoint", False):
         sync_sharepoint_list(config, all_rows, force_login, use_device_code)
@@ -4186,6 +4188,99 @@ def run_sync(
         fingerprint=fingerprint,
     )
     return 0
+
+
+DIRECT_SHIP_COMPANIES = ("matsuzaki", "nakadori", "fukuoka")
+DIRECT_SHIP_SOURCE_SHEET = "車両依頼書"
+DIRECT_SHIP_FILE_NAME = "ドライバー情報_宇美工場直送.xlsx"
+DIRECT_STATUS_PATH = SCRIPT_DIR / "driver_sync_status_direct.json"
+
+
+def ensure_direct_ship_workbook(graph_token: str, main_path: str, direct_path: str) -> None:
+    """宇美工場直送ファイルが無ければ営業用ファイルを丸ごとコピーして作る（書式・保護・マスク式をそのまま引き継ぐ）。"""
+    check = graph_request_with_retry("GET", f"{GRAPH_BASE}/me/drive/root:{direct_path}", graph_token)
+    if check.ok:
+        return
+    src = graph_get_drive_item(graph_token, main_path)
+    res = graph_request_with_retry(
+        "POST",
+        f"{GRAPH_BASE}/me/drive/items/{src['id']}/copy",
+        graph_token,
+        json={"name": direct_path.rsplit("/", 1)[-1]},
+    )
+    if res.status_code not in (200, 202):
+        raise RuntimeError(f"直送ファイルのコピー失敗: {res.status_code} {res.text[:200]}")
+    for _ in range(30):
+        time.sleep(3)
+        if graph_request_with_retry("GET", f"{GRAPH_BASE}/me/drive/root:{direct_path}", graph_token).ok:
+            logging.info("宇美工場直送ファイルを作成しました: %s", direct_path)
+            return
+    raise RuntimeError("直送ファイルのコピー完了を確認できませんでした")
+
+
+def publish_direct_ship(
+    graph_token: str,
+    config: dict[str, Any],
+    today: date,
+    all_rows: list[dict[str, Any]],
+    issue_messages: list[str] | None,
+) -> None:
+    """松崎運輸・中通・福岡ロジテックの車両依頼書分（宇美工場から直接出荷）だけを別ファイルへ反映。"""
+    global STATUS_PATH
+    od = config.get("onedrive_output", {})
+    main_path = od.get("path", "")
+    direct_path = od.get(
+        "direct_ship_path", main_path.rsplit("/", 1)[0] + "/" + DIRECT_SHIP_FILE_NAME
+    )
+    rows = [
+        r for r in all_rows
+        if r.get("依頼先") in DIRECT_SHIP_COMPANIES
+        and str(r.get("_source_sheet", "")).strip() == DIRECT_SHIP_SOURCE_SHEET
+    ]
+    messages = [
+        m for m in (issue_messages or [])
+        if DIRECT_SHIP_SOURCE_SHEET in m and any(f"{c}/" in m for c in DIRECT_SHIP_COMPANIES)
+    ]
+    sub_config = json.loads(json.dumps(config, default=str))
+    sub_config["onedrive_output"]["path"] = direct_path
+    fingerprint = sync_fingerprint(today, rows, len(messages), messages, sub_config)
+
+    global LINK_CACHE_PATH, VIEW_LINK_PATH
+    saved_paths = (STATUS_PATH, LINK_CACHE_PATH, VIEW_LINK_PATH)
+    STATUS_PATH = DIRECT_STATUS_PATH
+    LINK_CACHE_PATH = SCRIPT_DIR / "onedrive_link_cache_direct.json"
+    VIEW_LINK_PATH = SCRIPT_DIR / "宇美工場直送_閲覧リンク.txt"
+    try:
+        prev = load_previous_status()
+        ensure_direct_ship_workbook(graph_token, main_path, direct_path)
+        if (
+            os.environ.get("DRIVER_SYNC_FORCE") != "1"
+            and prev.get("ok")
+            and prev.get("fingerprint") == fingerprint
+        ):
+            write_last_synced_label(graph_token, sub_config)
+            logging.info("宇美工場直送: 変更なし — 最終更新時刻のみ更新")
+            write_status(
+                ok=True, message="sync-unchanged", row_count=len(rows),
+                last_patched_end_row=prev.get("last_patched_end_row"),
+                last_sheet_used_end_row=prev.get("last_sheet_used_end_row"),
+                fingerprint=fingerprint,
+            )
+            return
+        _, end_row, used_end = publish_onedrive_for_sales(
+            graph_token, sub_config, rows, len(messages), messages
+        )
+        logging.info("宇美工場直送: %d 件を反映 (%s)", len(rows), direct_path)
+        write_status(
+            ok=True, message="sync-complete", row_count=len(rows),
+            last_patched_end_row=end_row, last_sheet_used_end_row=used_end,
+            fingerprint=fingerprint,
+        )
+    except Exception as exc:  # 本体の同期は成功させたいので、直送側の失敗はログに残して続行
+        logging.error("宇美工場直送ファイルの反映に失敗: %s", exc)
+        write_status(ok=False, message="sync-failed", error=str(exc))
+    finally:
+        STATUS_PATH, LINK_CACHE_PATH, VIEW_LINK_PATH = saved_paths
 
 
 def sync_fingerprint(

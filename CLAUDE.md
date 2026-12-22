@@ -164,3 +164,9 @@ Graph API認証・token_cache.bin をそのまま再利用している（認証�
   `workflow_dispatch` をHTTP POSTで叩く設定を別途追加すること
   （URL: `.../actions/workflows/shipping_summary.yml/dispatches`、
   ヘッダー・PATは既存の`driver-sync`ジョブと同じものを使い回せる）。
+
+## 宇美工場直送ファイル（2026-12-22〜）
+
+- `/クロードコード/ドライバー情報_宇美工場直送.xlsx`：松崎運輸・中通・福岡ロジテックの「車両依頼書」由来の行だけ（宇美工場から直接出荷）。
+- 営業用ファイルを Graph でコピーして作成（無ければ自動で作り直す）→ 同じ書き込み処理に絞り込んだ行を渡すだけ。書式・マスク・保護は営業用と同一。
+- 別に保持する状態: `driver_sync_status_direct.json` / `onedrive_link_cache_direct.json` / `宇美工場直送_閲覧リンク.txt`。直送側が失敗しても本体の同期は成功扱い（ログにERROR）。
