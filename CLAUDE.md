@@ -6,7 +6,7 @@ OneDrive上の4社（matsuzaki/松崎運輸, nakadori/中通, fukuoka/福岡ロ�
 
 ## 現在の運用（2026-12-22〜）
 
-- **実行元はこのPCだけ**: Windowsタスク「ドライバー情報反映」が45分ごとに `run_driver_sync.bat` を実行（driver_sync → shipping_summary → normalize_paste の順）。設定し直すときは `自動同期を開始.bat`。ログは `driver_sync_task.log`
+- **実行元はこのPCだけ**: Windowsタスク「ドライバー情報反映」が45分ごとに `run_driver_sync.bat` を実行（driver_sync → normalize_paste → monthly_backup の順）。設定し直すときは `自動同期を開始.bat`。ログは `driver_sync_task.log`
 - **GitHub Actions（driver-sync / shipping-summary）は無効化中**。11/15からトークン切れで失敗し続けていたため。復活させるときは下の「トークン切れ対応」でトークンを更新してから `gh workflow enable` する。PCと同時に動かすとOneDriveのロックが競合する
 - **変更がなければ書き込まない**: 抽出結果・日付・設定・スクリプトの指紋が前回と同じなら、E1の最終更新時刻だけ更新して終了（約10秒）。強制的に全件書き込むときは `DRIVER_SYNC_FORCE=1`
 - 最終行が前回と同じときは、範囲外の交互色の塗り直しを省略する（1回あたり約2分の短縮）
@@ -137,33 +137,11 @@ OneDrive上の営業用Excelには書き込まない。
 
 このリポジトリは `C:\Users\1229\Desktop\AI関連－仮保存フォルダ\driver_sync.py` のコピー。
 ローカル側を直して動作確認したら、必ずこちらにもコピーしてpushすること
-（クラウド側はこのリポジトリの内容だけを実行する）。`shipping_summary.py` も同様。
+（クラウド側はこのリポジトリの内容だけを実行する）。
 
-## 出荷日別案件サマリー（shipping_summary.py）
+## 出荷日別案件サマリー（2026-12-23 廃止）
 
-`driver_sync.py` と同じ4社の元データを再集計し、OneDrive上の別Excel
-`/ドライバー情報/出荷日別案件サマリー.xlsx`（シート名: 出荷日サマリー）へ
-1時間ごとに「出荷日・件数・案件一覧」を書き込む。`driver_sync.py` の抽出関数・
-Graph API認証・token_cache.bin をそのまま再利用している（認証情報は共有）。
-
-- 表示範囲: 当日から3日先まで（`driver_sync_config.json` の
-  `shipping_summary_days_ahead` で変更可、未設定時は3）。
-- 当日が金曜日の場合は土日を挟むため火曜まで延長。延長後の範囲内に祝日が
-  あれば、その祝日の翌日まで再延長する（連休にも対応、`ship_window_end()`）。
-- 出荷日の判定は `driver_sync.py` の着日フィルタとは独立（着日範囲は広く
-  取った上で、出荷日側だけで表示範囲を絞り込む）。
-- 出力レイアウトは営業用Excelと同じ列構成（A〜G = 案件No/案件名/出荷日/着日/
-  備考/型式/車型）。見出し行（6行目）は営業用ExcelのA6:G6をGraph APIで読んで
-  そのままコピーし、7行目から出荷日昇順でデータ行を書き込む
-  （`fetch_main_header_row()` / `build_summary_xlsx_bytes()`）。
-  件数は日付ごとの行数で読み取れる（個別の件数列は持たない）。
-- 実行トリガー: `.github/workflows/shipping_summary.yml`（GitHub Actions
-  `schedule: "0 * * * *"` + `workflow_dispatch`）。GitHub Actions単体のcronは
-  最大1〜2時間遅延することがある（[[driver-sync-incidents]]参照）ため、
-  既存と同様に外部cronサービス（cron-job.org等）から1時間ごとに
-  `workflow_dispatch` をHTTP POSTで叩く設定を別途追加すること
-  （URL: `.../actions/workflows/shipping_summary.yml/dispatches`、
-  ヘッダー・PATは既存の`driver-sync`ジョブと同じものを使い回せる）。
+使われていなかったため削除。スクリプト・ワークフロー・OneDriveのファイル（ごみ箱へ）を撤去済み。
 
 ## 宇美工場直送ファイル（2026-12-22〜）
 
@@ -179,5 +157,4 @@ Graph API認証・token_cache.bin をそのまま再利用している（認証�
 | 強制終了で残ったロックが1時間同期を止める | ロックのPIDが生きていなければ即削除 |
 | 出庫案件シートE1の最終更新が10/22のまま | 両シートのE1を書き、失敗はWARNINGに |
 | 月次バックアップが12/1に失敗（無人でブラウザログインを開いて固まり強制終了）。月名も1か月ずれていた | 無人時はブラウザを開かずエラー。前月名で保存、出荷分も自動作成。45分ごとのbatで「未作成なら作る」方式にし、単独タスクは無効化 |
-| 出荷日サマリーが1行ずつINFOログを出しログが1日数MB | debugに変更 |
 | 止まっても誰も気付かない | 失敗時にデスクトップへ「★ドライバー情報_同期エラー.txt」、成功で自動削除 |

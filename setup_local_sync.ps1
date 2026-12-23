@@ -20,7 +20,6 @@ for %%A in (driver_sync_task.log) do if %%~zA GTR 5000000 move /y driver_sync_ta
 set FAILED=
 echo ==== %date% %time% start >> driver_sync_task.log
 "$python" driver_sync.py >> driver_sync_task.log 2>&1 || set FAILED=%FAILED% ドライバー情報
-"$python" shipping_summary.py >> driver_sync_task.log 2>&1 || set FAILED=%FAILED% 出荷日サマリー
 "$python" normalize_paste.py >> driver_sync_task.log 2>&1 || set FAILED=%FAILED% 貼り付け補正
 "$python" monthly_backup.py >> driver_sync_task.log 2>&1 || set FAILED=%FAILED% 月次バックアップ
 echo ==== %date% %time% end [%FAILED%] >> driver_sync_task.log
