@@ -9,29 +9,8 @@ if (-not (Test-Path "$repo\sheet_password.txt")) {
 }
 
 $python = "$env:LOCALAPPDATA\Programs\Python\Python314\python.exe"
-$bat = @"
-@echo off
-cd /d "%~dp0"
-set DRIVER_SYNC_UNATTENDED=1
-set PYTHONIOENCODING=utf-8
-set ALERT=%USERPROFILE%\Desktop\★ドライバー情報_同期エラー.txt
-rem ログが5MBを超えたら1世代だけ残して切り替え（Python側では開いたままのため名前変更できない）
-for %%A in (driver_sync_task.log) do if %%~zA GTR 5000000 move /y driver_sync_task.log driver_sync_task.log.old >nul
-set FAILED=
-echo ==== %date% %time% start >> driver_sync_task.log
-"$python" driver_sync.py >> driver_sync_task.log 2>&1 || set FAILED=%FAILED% ドライバー情報
-"$python" normalize_paste.py >> driver_sync_task.log 2>&1 || set FAILED=%FAILED% 貼り付け補正
-"$python" monthly_backup.py >> driver_sync_task.log 2>&1 || set FAILED=%FAILED% 月次バックアップ
-echo ==== %date% %time% end [%FAILED%] >> driver_sync_task.log
-rem 失敗したらデスクトップに知らせのファイルを置き、成功したら消す（止まっても気付けるように）
-if defined FAILED (
-  echo %date% %time% 失敗:%FAILED% > "%ALERT%"
-  echo 詳細は driver-sync-repo\driver_sync_task.log を確認。ログイン切れなら driver_sync.py --login を実行。>> "%ALERT%"
-) else (
-  if exist "%ALERT%" del "%ALERT%"
-)
-"@ -replace "`n", "`r`n"
-[IO.File]::WriteAllText("$repo\run_driver_sync.bat", $bat, [Text.Encoding]::Default)
+$bat = "@echo off`r`ncd /d `"%~dp0`"`r`n`"$python`" run_all.py`r`n"  # 処理はrun_all.pyに置く（batは1行・ASCIIのみ）
+[IO.File]::WriteAllText("$repo\run_driver_sync.bat", $bat, [Text.Encoding]::ASCII)
 
 $action = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument "--headless cmd.exe /c `"$repo\run_driver_sync.bat`"" -WorkingDirectory $repo
 $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(45) -RepetitionInterval (New-TimeSpan -Minutes 45)
