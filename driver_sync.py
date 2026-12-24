@@ -546,18 +546,50 @@ def resolve_sheet_map(
         resolved["anName"] = name_col
         resolved["_auto_anName"] = name_col
 
-    # 単一legのシートのみ、ドライバー4項目を完全一致で上書きし列挿入に追従。
-    # 複数leg（見出しが繰り返すシート）は曖昧になるため固定設定を維持する。
-    legs = resolved.get("legs", [])
-    if len(legs) == 1:
-        new_leg = dict(legs[0])
+    # ドライバー項目（都道府県を含む）は全シートで見出しから検出し、列挿入に追従する。
+    # 2便目以降は「会社名2」「乗務員3」のように末尾に数字が付くので、数字を外した見出しの
+    # 左から n 番目を n 便目とみなす。以前は複数便のシートが固定列のままで、
+    # 元シートに都道府県列が挿入された際に車番・携帯番号がずれ、都道府県も読まれなかった。
+    legs = [dict(leg) for leg in resolved.get("legs", [])]
+    found = find_driver_columns_by_header(header_grid)
+    for i, leg in enumerate(legs):
         for field in ("company", "driver", "plate", "phone"):
-            detected = detect_field_by_exact_label(header_grid, field)
-            if detected:
-                new_leg[field] = detected
-        resolved["legs"] = [new_leg]
-
+            cols = found.get(field, [])
+            if i < len(cols):
+                leg[field] = cols[i]
+    resolved["legs"] = legs
+    pref_cols = found.get("prefecture", [])
+    if pref_cols:
+        resolved["prefecture"] = pref_cols[0]
+    resolved["_header_found"] = {k: v for k, v in found.items()}
     return resolved
+
+
+DRIVER_HEADER_LABELS: dict[str, tuple[str, ...]] = {
+    "company": ("会社名", "運送会社", "協力会社", "傭車先"),
+    "driver": ("乗務員", "運転手", "ドライバー", "担当ドライバー"),
+    "prefecture": ("都道府県", "地域", "陸運局"),
+    "plate": ("車番", "車輌番号", "車両番号", "ナンバー"),
+    "phone": ("携帯番号", "携帯", "電話番号", "tel"),
+}
+
+
+def find_driver_columns_by_header(header_grid: list[list[Any]]) -> dict[str, list[str]]:
+    """ドライバー欄の見出しを探し、項目ごとに左から順の列記号リストを返す。"""
+    best: dict[str, list[str]] = {}
+    for row in header_grid:
+        found: dict[str, list[str]] = {}
+        for col_index, val in enumerate(row):
+            if val is None:
+                continue
+            base = re.sub(r"\d+$", "", normalize_header(str(val)))
+            for field, labels in DRIVER_HEADER_LABELS.items():
+                if base in {normalize_header(x) for x in labels}:
+                    found.setdefault(field, []).append(col_letter_from_index(col_index + 1))
+                    break
+        if len(found) > len(best):
+            best = found
+    return best
 
 
 def looks_like_address(text: str) -> bool:
@@ -820,6 +852,7 @@ def append_record_from_row_tuple(
             "会社名": driver["company"],
             "乗務員": driver["driver"],
             "都道府県": pref_val,
+            "_has_pref_col": bool(pref_col),
             "車番": plate_val,
             "携帯番号": driver["phone"],
             "携帯番号秘": driver["phone"],
@@ -4124,6 +4157,8 @@ def run_sync(
             data_start_row,
         )
 
+    column_problems = check_column_shapes(all_rows)
+
     dump_payload = {
         "today": str(today),
         "arr_days_back": arr_days_back,
@@ -4187,7 +4222,7 @@ def run_sync(
             fingerprint=fingerprint,
         )
         publish_direct_ship(graph_token, config, today, all_rows, issue_messages)
-        return 0
+        return 2 if column_problems else 0
 
     if od.get("enabled", True):
         graph_token = acquire_token(
@@ -4214,7 +4249,43 @@ def run_sync(
         last_sheet_used_end_row=sheet_used_end_row,
         fingerprint=fingerprint,
     )
-    return 0
+    return 2 if column_problems else 0
+
+
+_PHONE_RE = re.compile(r"^0\d{1,4}-?\d{1,4}-?\d{3,4}$")
+_HAS_DIGIT_RE = re.compile(r"\d")
+
+
+def check_column_shapes(rows: list[dict[str, Any]]) -> list[str]:
+    """元シートごとに、列の中身が想定どおりの形かを確かめる（列ずれ・読み漏れの検知）。
+
+    問題があれば ERROR を記録し、終了コード2で batがデスクトップに警告ファイルを出す。
+    """
+    problems: list[str] = []
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for r in rows:
+        groups.setdefault((r.get("依頼先", ""), str(r.get("_source_sheet", "")).strip()), []).append(r)
+
+    def values(group: list[dict[str, Any]], key: str) -> list[str]:
+        return [str(r.get(key, "") or "").strip() for r in group if str(r.get(key, "") or "").strip()]
+
+    for (company, sheet), group in groups.items():
+        label = f"{company}/{sheet}"
+        phones = values(group, "携帯番号")
+        if len(phones) >= 5 and sum(bool(_PHONE_RE.match(p)) for p in phones) / len(phones) < 0.7:
+            problems.append(f"{label}: 携帯番号列に電話番号でない値が多い（列ずれの疑い） 例={phones[:3]}")
+        plates = values(group, "車番")
+        if len(plates) >= 5 and sum(not _HAS_DIGIT_RE.search(p) for p in plates) / len(plates) > 0.3:
+            problems.append(f"{label}: 車番列に数字のない値が多い（都道府県などの列ずれの疑い） 例={plates[:3]}")
+        prefs = values(group, "都道府県")
+        if len(prefs) >= 5 and sum(bool(_HAS_DIGIT_RE.search(p)) for p in prefs) / len(prefs) > 0.3:
+            problems.append(f"{label}: 都道府県列に数字を含む値が多い（列ずれの疑い） 例={prefs[:3]}")
+        first_leg = [r for r in group if "2次配送" not in str(r.get("備考", ""))]
+        if len(plates) >= 10 and first_leg and not prefs and any(r.get("_has_pref_col") for r in group):
+            problems.append(f"{label}: 都道府県が1件も読めていない（元シートの都道府県列を検出できていない可能性）")
+    for p in problems:
+        logging.error("列チェック: %s", p)
+    return problems
 
 
 DIRECT_SHIP_COMPANIES = ("matsuzaki", "nakadori", "fukuoka")
